@@ -339,6 +339,125 @@ module.exports = async (req, res) => {
     const attendeeEmail = asString(body.attendee_email);
     const timeZone =
       asString(body.time_zone) || "America/New_York";
+    // -------------------- CANCELLATION ONLY HANDLER --------------------
+if (status === "cancelled" || status === "canceled") {
+  if (!clientId || !googleEventId) {
+    return json(res, 400, {
+      ok: false,
+      error: "Missing client_id or event_id",
+    });
+  }
+
+  const cancellationMappingKey =
+    `gcal:${clientId}:${googleEventId}:booking_uid`;
+
+  const icalUid = asString(body.ical_uid);
+
+  const calBookingUid = /@cal\.com$/i.test(icalUid)
+    ? icalUid.replace(/@cal\.com$/i, "")
+    : "";
+
+  const mappedBookingUid = await kv.get(
+    cancellationMappingKey
+  );
+
+  const manualBookingUid =
+    `gcal:${clientId}:${googleEventId}`;
+
+  const candidateUids = [
+    mappedBookingUid,
+    calBookingUid,
+    manualBookingUid,
+  ].filter(Boolean);
+
+  let matchedUid = "";
+  let matchedBooking = null;
+
+  for (const candidateUid of new Set(candidateUids)) {
+    const candidate = await kv.get(
+      `booking:${candidateUid}`
+    );
+
+    if (!candidate) {
+      continue;
+    }
+
+    if (asString(candidate.client_id) !== clientId) {
+      continue;
+    }
+
+    if (
+      candidate.google_event_id &&
+      asString(candidate.google_event_id) !== googleEventId
+    ) {
+      continue;
+    }
+
+    matchedUid = candidateUid;
+    matchedBooking = candidate;
+    break;
+  }
+
+  // Never create a booking from a cancellation.
+  if (!matchedBooking) {
+    return json(res, 200, {
+      ok: true,
+      status: "ignored",
+      reason: "no_existing_booking",
+      event_id: googleEventId,
+    });
+  }
+
+  // Preserve all existing customer and appointment information.
+  const cancelledBooking = {
+    ...matchedBooking,
+    confirmation_status: "cancelled",
+    calendar_status: "cancelled",
+    google_event_id: googleEventId,
+    cancelled_at:
+      matchedBooking.cancelled_at ||
+      new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  await kv.set(
+    `booking:${matchedUid}`,
+    cancelledBooking
+  );
+
+  // Remove the booking from its existing confirmation index.
+  if (matchedBooking.appointment_start) {
+    const originalStart = new Date(
+      matchedBooking.appointment_start
+    );
+
+    if (!Number.isNaN(originalStart.getTime())) {
+      const originalDateKey = getDateKey(
+        originalStart,
+        timeZone
+      );
+
+      await kv.srem(
+        `client:${clientId}:confirmations:${originalDateKey}`,
+        matchedUid
+      );
+    }
+  }
+
+  await kv.set(
+    cancellationMappingKey,
+    matchedUid
+  );
+
+  return json(res, 200, {
+    ok: true,
+    status: "updated",
+    booking_uid: matchedUid,
+    confirmation_status: "cancelled",
+    matched_existing_booking: true,
+  });
+}
+// -------------------- END CANCELLATION ONLY HANDLER --------------------
 
     const normalizedTitle = normalizeText(title);
 const manualCalendarEvent =
