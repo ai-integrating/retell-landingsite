@@ -188,6 +188,13 @@ module.exports = async (req, res) => {
   "booking_uid",
   "bookingUid",
 ]);
+  const call_type = asString(
+  pick(body, ["call_type", "callType"])
+).toLowerCase();
+
+const client_id = asString(
+  pick(body, ["client_id", "clientId"])
+);
   const notes = pick(body, [
     "notes",
     "note",
@@ -283,7 +290,46 @@ appointment_time: asString(appointment_time, ""),
       agentId: agent_id, phoneNumber: from_number,
     });
     if (pinnedVersion !== undefined) payload.override_agent_version = pinnedVersion;
+// -------------------- CONFIRMATION SAFETY CHECK --------------------
+if (call_type === "appointment_confirmation") {
+  const bookingUid = asString(booking_uid);
 
+  if (!bookingUid || !client_id) {
+    return json(res, 400, {
+      ok: false,
+      error: "Missing booking_uid or client_id",
+    });
+  }
+
+  const booking = await kv.get(`booking:${bookingUid}`);
+
+  if (!booking) {
+    return json(res, 200, {
+      ok: true,
+      status: "skipped",
+      reason: "booking_not_found",
+      booking_uid: bookingUid,
+    });
+  }
+
+  if (asString(booking.client_id) !== client_id) {
+    return json(res, 403, {
+      ok: false,
+      error: "Booking client mismatch",
+    });
+  }
+
+  if (booking.confirmation_status !== "pending") {
+    return json(res, 200, {
+      ok: true,
+      status: "skipped",
+      reason: "booking_not_pending",
+      booking_uid: bookingUid,
+      confirmation_status: booking.confirmation_status,
+    });
+  }
+}
+// -------------------- END CONFIRMATION SAFETY CHECK --------------------
     const resp = await axios.post(url, payload, {
       headers: {
         Authorization: `Bearer ${RETELL_API_KEY}`,
