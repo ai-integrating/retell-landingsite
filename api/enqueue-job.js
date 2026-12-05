@@ -1,6 +1,7 @@
 // /api/enqueue-job.js
 
 const axios = require("axios");
+const { timingSafeEqual } = require("node:crypto");
 const { kv } = require("@vercel/kv");
 
 // Keep enqueue/provision records for 30 days.
@@ -622,6 +623,68 @@ function buildCleanPayload(body, submissionId, roleKey) {
 // HANDLER
 // -------------------------------------------------------
 
+function authorizedHandoff(req) {
+  const secret = process.env.PROVISIONING_HANDOFF_SECRET;
+  if (!secret) return false;
+
+  const expected = Buffer.from(`Bearer ${secret}`);
+  const provided = Buffer.from(String(req.headers?.authorization || ""));
+  return expected.length === provided.length &&
+    timingSafeEqual(expected, provided);
+}
+
+function postAgentCreator(url, payload) {
+  return axios.post(url, payload, {
+    timeout: 15000,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function handoffResult(record, status) {
+  return {
+    ok: true,
+    job_id: record.submission_id,
+    idempotency_key: record.submission_id,
+    role: record.role,
+    handoff_status: status,
+  };
+}
+
+async function releasePreparedJob(res, record, url) {
+  const claimKey = `enqrelease:${record.submission_id}`;
+  const claimed = await kv.set(claimKey, "dispatch_started", {
+    nx: true,
+    ex: RECORD_TTL_SECONDS,
+  });
+
+  if (!claimed) {
+    if (await kv.get(claimKey) === "forwarded") {
+      return res.status(200).json(handoffResult(record, "forwarded_to_zapier"));
+    }
+
+    // A timeout can happen after Zapier accepts the request. Keep the
+    // claim and reconcile against Zap History before any manual retry.
+    return res.status(409).json({
+      ok: false,
+      handoff_status: "dispatch_unconfirmed",
+      job_id: record.submission_id,
+    });
+  }
+
+  try {
+    await postAgentCreator(url, record.payload);
+    await kv.set(claimKey, "forwarded", { ex: RECORD_TTL_SECONDS });
+  } catch {
+    return res.status(502).json({
+      ok: false,
+      handoff_status: "dispatch_unconfirmed",
+      job_id: record.submission_id,
+    });
+  }
+
+  return res.status(200).json(handoffResult(record, "forwarded_to_zapier"));
+}
+
 module.exports = async function enqueueJob(req, res) {
   setCors(res);
 
@@ -636,6 +699,7 @@ module.exports = async function enqueueJob(req, res) {
     });
   }
 
+  let handoffAction;
   let submissionId = "";
   let enqueueKey = "";
   let provisionKey = "";
@@ -644,6 +708,16 @@ module.exports = async function enqueueJob(req, res) {
 
   try {
     const body = await readJsonBody(req);
+    handoffAction = body.handoff_action;
+
+    if (handoffAction !== undefined) {
+      if (handoffAction !== "prepare" && handoffAction !== "release") {
+        return res.status(400).json({ ok: false, error: "Invalid handoff action." });
+      }
+      if (!authorizedHandoff(req)) {
+        return res.status(401).json({ ok: false, error: "Unauthorized handoff." });
+      }
+    }
 
     submissionId = normalizeSubmissionId(
       pick(
@@ -685,6 +759,9 @@ module.exports = async function enqueueJob(req, res) {
     const existingProvision = await kv.get(provisionKey);
 
     if (existingProvision?.status === "completed") {
+      if (handoffAction === "prepare") {
+        return res.status(409).json({ ok: false, handoff_status: "provisioning_completed" });
+      }
       return res.status(200).json({
         ok: true,
         queued: false,
@@ -707,6 +784,9 @@ module.exports = async function enqueueJob(req, res) {
       existingProvision?.status === "creating_agent" ||
       existingProvision?.status === "purchasing_number"
     ) {
+      if (handoffAction === "prepare") {
+        return res.status(409).json({ ok: false, handoff_status: "provisioning_in_progress" });
+      }
       return res.status(202).json({
         ok: true,
         queued: true,
@@ -737,6 +817,9 @@ module.exports = async function enqueueJob(req, res) {
     lockAcquired = Boolean(lockResult);
 
     if (!lockAcquired) {
+      if (handoffAction) {
+        return res.status(409).json({ ok: false, handoff_status: "enqueue_in_progress" });
+      }
       return res.status(202).json({
         ok: true,
         queued: true,
@@ -751,6 +834,9 @@ module.exports = async function enqueueJob(req, res) {
     const provisionAfterLock = await kv.get(provisionKey);
 
     if (provisionAfterLock?.status === "completed") {
+      if (handoffAction === "prepare") {
+        return res.status(409).json({ ok: false, handoff_status: "provisioning_completed" });
+      }
       return res.status(200).json({
         ok: true,
         queued: false,
@@ -771,6 +857,9 @@ module.exports = async function enqueueJob(req, res) {
       provisionAfterLock?.status === "creating_agent" ||
       provisionAfterLock?.status === "purchasing_number"
     ) {
+      if (handoffAction === "prepare") {
+        return res.status(409).json({ ok: false, handoff_status: "provisioning_in_progress" });
+      }
       return res.status(202).json({
         ok: true,
         queued: true,
@@ -786,57 +875,82 @@ module.exports = async function enqueueJob(req, res) {
     }
 
     const existingEnqueue = await kv.get(enqueueKey);
+    if (existingEnqueue?.status === "prepared") {
+      if (handoffAction === "prepare") {
+        if (await kv.get(`enqrelease:${submissionId}`)) {
+          return res.status(409).json({ ok: false, handoff_status: "release_already_started" });
+        }
+        return res.status(200).json(handoffResult(existingEnqueue, "prepared"));
+      }
+      if (handoffAction === "release") {
+        return await releasePreparedJob(res, existingEnqueue, agentCreatorWebhookUrl);
+      }
+      return res.status(409).json({ ok: false, handoff_status: "prepared_job" });
+    }
+
+    if (handoffAction === "release" || (handoffAction === "prepare" && existingEnqueue)) {
+      return res.status(409).json({ ok: false, handoff_status: "job_not_preparable_or_releasable" });
+    }
+
     const previousAttempts = Number(
       existingEnqueue?.attempt_count || 0
     );
 
- const explicitRole = pick(
-  body,
-  ["agent_role", "role", "a_role"],
-  ""
-);
+    const explicitRole = pick(
+      body,
+      ["agent_role", "role", "a_role"],
+      ""
+    );
 
-const agentSelection = pick(
-  body,
-  [
-    "purchased_package",
-    "package",
-    "subscription",
-    "subscription_plan",
-    "agent_name",
-    "a_name",
-    "voice_name",
-  ],
-  ""
-);
+    const agentSelection = pick(
+      body,
+      [
+        "purchased_package",
+        "package",
+        "subscription",
+        "subscription_plan",
+        "agent_name",
+        "a_name",
+        "voice_name",
+      ],
+      ""
+    );
 
-const agentName = String(
-  pick(
-    body,
-    ["agent_name", "a_name", "voice_name"],
-    ""
-  )
-)
-  .trim()
-  .toLowerCase();
+    const agentName = String(
+      pick(
+        body,
+        ["agent_name", "a_name", "voice_name"],
+        ""
+      )
+    )
+      .trim()
+      .toLowerCase();
 
-const roleByAgentName = {
-  ava: "scheduler",
-  peter: "estimator",
-  marcus: "receptionist",
-};
+    const roleByAgentName = {
+      ava: "scheduler",
+      peter: "estimator",
+      marcus: "receptionist",
+    };
 
-const roleKey = normalizeRole(
-  explicitRole ||
-  roleByAgentName[agentName] ||
-  agentSelection ||
-  "receptionist"
-);
-    const cleanPayload = buildCleanPayload(
-  body,
-  submissionId,
-  roleKey
-);
+    const roleKey = normalizeRole(
+      explicitRole ||
+      roleByAgentName[agentName] ||
+      agentSelection ||
+      "receptionist"
+    );
+    const { handoff_action, ...payloadFields } = body;
+    const cleanPayload = buildCleanPayload(payloadFields, submissionId, roleKey);
+
+    if (handoffAction === "prepare") {
+      const record = {
+        status: "prepared",
+        submission_id: submissionId,
+        role: roleKey,
+        payload: cleanPayload,
+      };
+      await kv.set(enqueueKey, record, { ex: RECORD_TTL_SECONDS });
+      return res.status(200).json(handoffResult(record, "prepared"));
+    }
 
     // Record the forwarding attempt for observability.
     await kv.set(
@@ -855,16 +969,7 @@ const roleKey = normalizeRole(
       }
     );
 
-    const zapierResponse = await axios.post(
-      agentCreatorWebhookUrl,
-      cleanPayload,
-      {
-        timeout: 15000,
-        headers: {
-          "Content-Type": "application/json",
-        },
-      }
-    );
+    const zapierResponse = await postAgentCreator(agentCreatorWebhookUrl, cleanPayload);
 
     // Forwarded is not the same as provisioned.
     // It only confirms Zapier accepted the webhook request.
@@ -895,6 +1000,9 @@ const roleKey = normalizeRole(
       attempt_count: previousAttempts + 1,
     });
   } catch (error) {
+    if (handoffAction !== undefined) {
+      return res.status(503).json({ ok: false, handoff_status: "handoff_unavailable" });
+    }
     const details =
       error?.response?.data ||
       error?.message ||
