@@ -739,14 +739,16 @@ module.exports = async function enqueueJob(req, res) {
       });
     }
 
-    const agentCreatorWebhookUrl =
-      process.env.AGENT_CREATOR_WEBHOOK_URL;
+    const webhookKey = process.env.VERCEL_ENV === "preview"
+      ? "PREVIEW_AGENT_CREATOR_WEBHOOK_URL"
+      : "AGENT_CREATOR_WEBHOOK_URL";
+    const agentCreatorWebhookUrl = process.env[webhookKey];
 
     if (!agentCreatorWebhookUrl) {
       return res.status(500).json({
         ok: false,
         error:
-          "Missing AGENT_CREATOR_WEBHOOK_URL environment variable.",
+          `Missing ${webhookKey} environment variable.`,
         idempotency_key: submissionId,
       });
     }

@@ -117,3 +117,22 @@ test("legacy enqueue still dispatches immediately and cannot be prepared afterwa
   assert.equal((await call({ job_id, handoff_action: "prepare" })).code, 409);
   assert.equal(posts.length, before + 1);
 });
+
+test("Preview requires its own webhook and never falls back to the live URL", async () => {
+  process.env.VERCEL_ENV = "preview";
+  const job_id = "400";
+  const before = posts.length;
+  const prepare = { job_id, handoff_action: "prepare" };
+
+  try {
+    assert.equal((await call(prepare)).code, 500);
+    assert.equal(posts.length, before);
+    process.env.PREVIEW_AGENT_CREATOR_WEBHOOK_URL = "https://zapier.invalid/preview";
+    assert.equal((await call(prepare)).data.handoff_status, "prepared");
+    assert.equal((await call({ job_id, handoff_action: "release" })).code, 200);
+    assert.equal(posts.at(-1).url, "https://zapier.invalid/preview");
+  } finally {
+    delete process.env.VERCEL_ENV;
+    delete process.env.PREVIEW_AGENT_CREATOR_WEBHOOK_URL;
+  }
+});
